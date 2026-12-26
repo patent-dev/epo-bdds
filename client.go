@@ -26,7 +26,7 @@ import (
 //go:generate go run github.com/oapi-codegen/oapi-codegen/v2/cmd/oapi-codegen@v2.5.0 -package generated -generate types -o generated/types_gen.go openapi.yaml
 
 // Version is the library version. It surfaces through the default User-Agent.
-const Version = "0.2.6"
+const Version = "0.2.7"
 
 // DefaultUserAgent identifies this library in outbound requests.
 const DefaultUserAgent = "epo-bdds-go/" + Version + " (patent.dev; +https://github.com/patent-dev/epo-bdds)"
