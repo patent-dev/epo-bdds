@@ -128,7 +128,22 @@ paths:
   /products/{productId}/delivery/{deliveryId}/file/{fileId}/download:
     get:
       summary: Download delivery file
-      description: Download a specific file from a product delivery
+      description: |
+        Download a specific file from a product delivery.
+
+        The endpoint supports single byte ranges (observed 2026-12-26): a
+        `Range: bytes=N-` request is answered with 206 and a `Content-Range`
+        header, a start offset at or beyond the file size with 416. `If-Range`
+        with the strong `ETag` of an earlier response is honoured: when the
+        entity tag no longer matches, the range is ignored and the whole file
+        is sent with 200. The server sends no `Last-Modified` header.
+
+        The server resets a download stream after 30 minutes, so large files
+        on slow connections have to be continued with a range request.
+
+        No response was observed with a `Content-Encoding` header. Byte
+        offsets refer to the stored file, so the client asks for the body
+        unencoded (`Accept-Encoding: identity`).
       operationId: downloadFile
       tags:
         - Downloads
@@ -153,9 +168,48 @@ paths:
           schema:
             type: integer
           description: File ID
+        - name: Range
+          in: header
+          required: false
+          schema:
+            type: string
+          example: bytes=1048576-
+          description: Byte range to return instead of the whole file
+        - name: If-Range
+          in: header
+          required: false
+          schema:
+            type: string
+          description: |
+            Strong ETag of an earlier response for this file. The range is only
+            applied while the file still has this entity tag; otherwise the
+            whole file is returned with 200.
       responses:
         '200':
-          description: File content
+          description: Whole file content
+          headers:
+            ETag:
+              $ref: '#/components/headers/ETag'
+            Accept-Ranges:
+              schema:
+                type: string
+                example: bytes
+              description: Present on whole-file responses
+          content:
+            application/octet-stream:
+              schema:
+                type: string
+                format: binary
+        '206':
+          description: Requested byte range of the file
+          headers:
+            ETag:
+              $ref: '#/components/headers/ETag'
+            Content-Range:
+              schema:
+                type: string
+                example: bytes 100-299/406624
+              description: Returned range and total file size in bytes
           content:
             application/octet-stream:
               schema:
@@ -165,8 +219,25 @@ paths:
           description: Unauthorized - invalid or expired token
         '404':
           description: File not found
+        '416':
+          description: Range start is at or beyond the end of the file (empty body)
+          headers:
+            Content-Range:
+              schema:
+                type: string
+                example: bytes */406624
+              description: Total file size in bytes
 
 components:
+  headers:
+    ETag:
+      schema:
+        type: string
+        example: '"bucket/path/file.zip/1756994543836756"'
+      description: |
+        Strong entity tag of the stored file (storage object path plus
+        generation number). It changes when the file is replaced.
+
   securitySchemes:
     BearerAuth:
       type: http

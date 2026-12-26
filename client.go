@@ -19,6 +19,12 @@ import (
 	"github.com/patent-dev/epo-bdds/generated"
 )
 
+// The typed client under generated/ is produced from openapi.yaml. The
+// generator version is pinned: other versions emit different code.
+//
+//go:generate go run github.com/oapi-codegen/oapi-codegen/v2/cmd/oapi-codegen@v2.5.0 -package generated -generate client -o generated/client_gen.go openapi.yaml
+//go:generate go run github.com/oapi-codegen/oapi-codegen/v2/cmd/oapi-codegen@v2.5.0 -package generated -generate types -o generated/types_gen.go openapi.yaml
+
 // Version is the library version. It surfaces through the default User-Agent.
 const Version = "0.2.5"
 
@@ -39,6 +45,13 @@ type Client struct {
 	httpClient      *http.Client
 	generatedClient *generated.ClientWithResponses
 
+	// File downloads use their own HTTP client: http.Client.Timeout covers
+	// the whole response body, which would cut every large download, so this
+	// one has none and each download attempt watches for a stalled stream
+	// instead (see download.attempt).
+	downloadHTTP   *http.Client
+	downloadClient *generated.Client
+
 	tokenMu     sync.Mutex
 	token       string
 	tokenExpiry time.Time
@@ -50,9 +63,21 @@ type Config struct {
 	Password   string        // EPO BDDS password
 	BaseURL    string        // Base URL for API (default: https://publication-bdds.apps.epo.org)
 	UserAgent  string        // Optional custom user agent
-	MaxRetries int           // Maximum number of retries (default: 3)
+	MaxRetries int           // Maximum number of retries (default: 3; negative: no retries)
 	RetryDelay time.Duration // Delay between retries (default: 1s)
-	Timeout    time.Duration // Request timeout (default: 30s)
+
+	// Timeout limits a whole request including its response body (default:
+	// 30s). File downloads are the exception: there it limits the wait for
+	// the response headers and any gap without data, not the transfer as a
+	// whole, so a large file is not cut while data keeps arriving.
+	Timeout time.Duration
+
+	// MaxResumes is how often one download may be continued after a stream
+	// broke that had delivered data. Such a break does not count against
+	// MaxRetries, which then only bounds consecutive attempts without any
+	// data (default: 100; negative: every broken stream counts against
+	// MaxRetries).
+	MaxResumes int
 }
 
 // DefaultConfig returns default configuration
@@ -63,6 +88,7 @@ func DefaultConfig() *Config {
 		MaxRetries: 3,
 		RetryDelay: time.Second,
 		Timeout:    30 * time.Second,
+		MaxResumes: 100,
 	}
 }
 
@@ -93,6 +119,9 @@ func NewClient(config *Config) (*Client, error) {
 	if cfg.Timeout == 0 {
 		cfg.Timeout = defaults.Timeout
 	}
+	if cfg.MaxResumes == 0 {
+		cfg.MaxResumes = defaults.MaxResumes
+	}
 	config = cfg
 
 	httpClient := &http.Client{
@@ -121,6 +150,16 @@ func NewClient(config *Config) (*Client, error) {
 		return nil, fmt.Errorf("failed to create client: %w", err)
 	}
 	client.generatedClient = genClient
+
+	client.downloadHTTP = &http.Client{CheckRedirect: refuseLoginRedirect}
+	client.downloadClient, err = generated.NewClient(
+		config.BaseURL+"/bdds/bdds-bff-service/prod/api",
+		generated.WithHTTPClient(client.downloadHTTP),
+		generated.WithRequestEditorFn(client.authRequestEditor),
+	)
+	if err != nil {
+		return nil, fmt.Errorf("failed to create download client: %w", err)
+	}
 
 	return client, nil
 }
@@ -278,10 +317,22 @@ func (c *Client) authenticateLocked(ctx context.Context) error {
 // force re-authentication). Other 4xx responses are returned immediately. The
 // backoff wait honours context cancellation.
 func (c *Client) retryableRequest(ctx context.Context, fn func() error) error {
+	return c.retry(ctx, fn, nil)
+}
+
+// retry runs fn until it succeeds, fails permanently or the budget is used up.
+// Config.MaxRetries bounds consecutive failed attempts. progressed, if set,
+// reports whether the attempt that just failed still got somewhere (a download
+// stream that delivered data before it broke): such a failure starts the count
+// of consecutive failures over, at most Config.MaxResumes times per call.
+func (c *Client) retry(ctx context.Context, fn func() error, progressed func() bool) error {
+	maxRetries := max(c.config.MaxRetries, 0)
+	maxResumes := max(c.config.MaxResumes, 0)
+
 	var lastErr error
-	reauthed := false
-	attempts := 0
-	for attempt := 0; attempt <= c.config.MaxRetries; attempt++ {
+	unauthorized := false // the previous attempt failed with a 401
+	attempts, failures, resumes := 0, 0, 0
+	for {
 		attempts++
 		err := fn()
 		if err == nil {
@@ -290,23 +341,33 @@ func (c *Client) retryableRequest(ctx context.Context, fn func() error) error {
 		lastErr = err
 
 		retry, after := c.classifyRetry(err)
-		if !retry || attempt == c.config.MaxRetries {
+		if !retry {
 			break
 		}
-
-		// On 401, force re-auth by clearing the cached token. Re-auth happens
-		// at most once per call: a second 401 with a fresh token means the
-		// credentials or subscription are rejected, which is permanent.
-		var authErr *AuthError
-		if errors.As(err, &authErr) && authErr.StatusCode == http.StatusUnauthorized {
-			if reauthed {
-				break
-			}
-			reauthed = true
-			c.clearToken()
+		if progressed != nil && progressed() && resumes < maxResumes {
+			resumes++
+			failures = 0
+		} else if failures == maxRetries {
+			break
+		} else {
+			failures++
 		}
 
-		wait := time.Duration(attempt+1) * c.config.RetryDelay
+		// On 401, force re-auth by clearing the cached token. A call may
+		// outlive a token more than once, so this is not limited per call,
+		// but a second 401 in a row, with a fresh token, means the
+		// credentials or subscription are rejected, which is permanent.
+		var authErr *AuthError
+		is401 := errors.As(err, &authErr) && authErr.StatusCode == http.StatusUnauthorized
+		if is401 {
+			if unauthorized {
+				break
+			}
+			c.clearToken()
+		}
+		unauthorized = is401
+
+		wait := time.Duration(max(failures, 1)) * c.config.RetryDelay
 		if after > wait {
 			wait = after
 		}
@@ -472,95 +533,6 @@ func (c *Client) GetProduct(ctx context.Context, productID int) (*ProductWithDel
 	})
 
 	return result, err
-}
-
-// DownloadFile downloads a file to the provided writer
-func (c *Client) DownloadFile(ctx context.Context, productID, deliveryID, fileID int, dst io.Writer) error {
-	return c.DownloadFileWithProgress(ctx, productID, deliveryID, fileID, dst, nil)
-}
-
-// DownloadFileWithProgress downloads a file to the provided writer with progress callback.
-// If an attempt fails after partially writing to dst, the retry rewinds a seekable
-// destination (truncating it when supported, as *os.File is) before copying again,
-// so the output is always byte-exact or the call errors - never silently corrupted.
-// A non-seekable destination with partial data fails fast instead of retrying.
-func (c *Client) DownloadFileWithProgress(ctx context.Context, productID, deliveryID, fileID int, dst io.Writer, progressFn func(bytesWritten, totalBytes int64)) error {
-	counting := &countingWriter{w: dst}
-	return c.retryableRequest(ctx, func() error {
-		resp, err := c.generatedClient.DownloadFile(ctx, productID, deliveryID, fileID)
-		if err != nil {
-			return err
-		}
-		defer func() { _ = resp.Body.Close() }()
-
-		if resp.StatusCode == http.StatusNotFound {
-			return &NotFoundError{
-				Resource: "file",
-				ID:       fmt.Sprintf("%d/%d/%d", productID, deliveryID, fileID),
-			}
-		}
-
-		if resp.StatusCode != http.StatusOK {
-			body, _ := io.ReadAll(resp.Body)
-			return statusToError(resp.StatusCode, resp.Header, body)
-		}
-
-		// A redirect away from BDDS that ends in an HTML page (a login or
-		// error page on another host) must not be saved as the file.
-		if err := checkForeignHTML(c.apiHost, resp); err != nil {
-			return err
-		}
-
-		// A previous attempt already wrote bytes; rewind the destination so
-		// the restarted copy cannot append to partial output.
-		if counting.n > 0 {
-			if err := restartDownloadDestination(dst); err != nil {
-				return &nonRetryableError{err: err}
-			}
-			counting.n = 0
-		}
-
-		// If progress callback provided, wrap reader
-		var reader io.Reader = resp.Body
-		if progressFn != nil {
-			reader = &progressReader{
-				reader:     resp.Body,
-				total:      resp.ContentLength,
-				progressFn: progressFn,
-			}
-		}
-
-		if _, err := io.Copy(counting, reader); err != nil {
-			// Partial output in a destination that cannot be rewound would be
-			// corrupted by a retry, so fail fast instead.
-			if counting.n > 0 {
-				if _, ok := dst.(io.Seeker); !ok {
-					return &nonRetryableError{err: fmt.Errorf("download interrupted after %d bytes written to non-seekable destination, cannot retry safely: %w", counting.n, err)}
-				}
-			}
-			return err
-		}
-		return nil
-	})
-}
-
-// restartDownloadDestination rewinds a partially written download destination
-// so a retried copy starts from the beginning. The writer must be seekable; if
-// it also supports truncation (as *os.File does), the partial content is removed.
-func restartDownloadDestination(dst io.Writer) error {
-	seeker, ok := dst.(io.Seeker)
-	if !ok {
-		return fmt.Errorf("cannot retry download: destination is not seekable and already contains partial data")
-	}
-	if _, err := seeker.Seek(0, io.SeekStart); err != nil {
-		return fmt.Errorf("failed to rewind destination for download retry: %w", err)
-	}
-	if truncator, ok := dst.(interface{ Truncate(int64) error }); ok {
-		if err := truncator.Truncate(0); err != nil {
-			return fmt.Errorf("failed to truncate destination for download retry: %w", err)
-		}
-	}
-	return nil
 }
 
 // GetProductByName finds a product by name

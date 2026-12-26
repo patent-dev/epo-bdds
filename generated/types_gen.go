@@ -129,5 +129,16 @@ type AuthenticateFormdataBodyGrantType string
 // AuthenticateFormdataBodyScope defines parameters for Authenticate.
 type AuthenticateFormdataBodyScope string
 
+// DownloadFileParams defines parameters for DownloadFile.
+type DownloadFileParams struct {
+	// Range Byte range to return instead of the whole file
+	Range *string `json:"Range,omitempty"`
+
+	// IfRange Strong ETag of an earlier response for this file. The range is only
+	// applied while the file still has this entity tag; otherwise the
+	// whole file is returned with 200.
+	IfRange *string `json:"If-Range,omitempty"`
+}
+
 // AuthenticateFormdataRequestBody defines body for Authenticate for application/x-www-form-urlencoded ContentType.
 type AuthenticateFormdataRequestBody AuthenticateFormdataBody

@@ -100,7 +100,7 @@ type ClientInterface interface {
 	GetProduct(ctx context.Context, productId int, reqEditors ...RequestEditorFn) (*http.Response, error)
 
 	// DownloadFile request
-	DownloadFile(ctx context.Context, productId int, deliveryId int, fileId int, reqEditors ...RequestEditorFn) (*http.Response, error)
+	DownloadFile(ctx context.Context, productId int, deliveryId int, fileId int, params *DownloadFileParams, reqEditors ...RequestEditorFn) (*http.Response, error)
 }
 
 func (c *Client) AuthenticateWithBody(ctx context.Context, params *AuthenticateParams, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
@@ -151,8 +151,8 @@ func (c *Client) GetProduct(ctx context.Context, productId int, reqEditors ...Re
 	return c.Client.Do(req)
 }
 
-func (c *Client) DownloadFile(ctx context.Context, productId int, deliveryId int, fileId int, reqEditors ...RequestEditorFn) (*http.Response, error) {
-	req, err := NewDownloadFileRequest(c.Server, productId, deliveryId, fileId)
+func (c *Client) DownloadFile(ctx context.Context, productId int, deliveryId int, fileId int, params *DownloadFileParams, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	req, err := NewDownloadFileRequest(c.Server, productId, deliveryId, fileId, params)
 	if err != nil {
 		return nil, err
 	}
@@ -278,7 +278,7 @@ func NewGetProductRequest(server string, productId int) (*http.Request, error) {
 }
 
 // NewDownloadFileRequest generates requests for DownloadFile
-func NewDownloadFileRequest(server string, productId int, deliveryId int, fileId int) (*http.Request, error) {
+func NewDownloadFileRequest(server string, productId int, deliveryId int, fileId int, params *DownloadFileParams) (*http.Request, error) {
 	var err error
 
 	var pathParam0 string
@@ -320,6 +320,32 @@ func NewDownloadFileRequest(server string, productId int, deliveryId int, fileId
 	req, err := http.NewRequest("GET", queryURL.String(), nil)
 	if err != nil {
 		return nil, err
+	}
+
+	if params != nil {
+
+		if params.Range != nil {
+			var headerParam0 string
+
+			headerParam0, err = runtime.StyleParamWithLocation("simple", false, "Range", runtime.ParamLocationHeader, *params.Range)
+			if err != nil {
+				return nil, err
+			}
+
+			req.Header.Set("Range", headerParam0)
+		}
+
+		if params.IfRange != nil {
+			var headerParam1 string
+
+			headerParam1, err = runtime.StyleParamWithLocation("simple", false, "If-Range", runtime.ParamLocationHeader, *params.IfRange)
+			if err != nil {
+				return nil, err
+			}
+
+			req.Header.Set("If-Range", headerParam1)
+		}
+
 	}
 
 	return req, nil
@@ -380,7 +406,7 @@ type ClientWithResponsesInterface interface {
 	GetProductWithResponse(ctx context.Context, productId int, reqEditors ...RequestEditorFn) (*GetProductResponse, error)
 
 	// DownloadFileWithResponse request
-	DownloadFileWithResponse(ctx context.Context, productId int, deliveryId int, fileId int, reqEditors ...RequestEditorFn) (*DownloadFileResponse, error)
+	DownloadFileWithResponse(ctx context.Context, productId int, deliveryId int, fileId int, params *DownloadFileParams, reqEditors ...RequestEditorFn) (*DownloadFileResponse, error)
 }
 
 type AuthenticateResponse struct {
@@ -506,8 +532,8 @@ func (c *ClientWithResponses) GetProductWithResponse(ctx context.Context, produc
 }
 
 // DownloadFileWithResponse request returning *DownloadFileResponse
-func (c *ClientWithResponses) DownloadFileWithResponse(ctx context.Context, productId int, deliveryId int, fileId int, reqEditors ...RequestEditorFn) (*DownloadFileResponse, error) {
-	rsp, err := c.DownloadFile(ctx, productId, deliveryId, fileId, reqEditors...)
+func (c *ClientWithResponses) DownloadFileWithResponse(ctx context.Context, productId int, deliveryId int, fileId int, params *DownloadFileParams, reqEditors ...RequestEditorFn) (*DownloadFileResponse, error) {
+	rsp, err := c.DownloadFile(ctx, productId, deliveryId, fileId, params, reqEditors...)
 	if err != nil {
 		return nil, err
 	}

@@ -36,11 +36,12 @@ import (
 // and is exercised over the ListProducts fixture (it is a pure in-memory filter
 // over the product list, with no distinct response body of its own).
 //
-// The two streaming methods (DownloadFile / DownloadFileWithProgress) write raw
-// file bytes to an io.Writer and have NO parsed JSON response to fixture; the
-// demo records only the download METADATA (ids/size/checksum/byte count), which
-// the kindRawMeta row asserts shape on. Their byte-streaming behaviour is covered
-// by the integration tests, not this fixture table.
+// The three streaming methods (DownloadFile / DownloadFileWithProgress /
+// DownloadFileResumable) write raw file bytes to an io.Writer and have NO parsed
+// JSON response to fixture; the demo records only the download METADATA
+// (ids/size/checksum/byte count), which the kindRawMeta row asserts shape on.
+// Their byte-streaming behaviour is covered by the integration tests and, for
+// interrupted and resumed streams, by download_test.go, not this fixture table.
 //
 //go:embed testdata/examples/*.json
 var exampleFS embed.FS

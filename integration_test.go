@@ -3,6 +3,7 @@
 package bdds_test
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"net/http"
@@ -17,7 +18,7 @@ import (
 )
 
 // This file holds one live integration test per EPO BDDS convenience method (all
-// 6), each named TestIntegration<MethodName> so it maps 1:1 to the Client methods
+// 7), each named TestIntegration<MethodName> so it maps 1:1 to the Client methods
 // in client.go (verified by scripts/check-integration-coverage.sh).
 // Run with: go test -tags=integration -count=1 ./...
 //
@@ -26,10 +27,11 @@ import (
 //   - 401/403 (not subscribed), 404 (resource gone) and 429 (rate limited) skip
 //     cleanly via skipExpected, so an unprovisioned account stays green.
 //
-// BDDS files are bulk data and can be gigabytes. The two Download* tests therefore
+// BDDS files are bulk data and can be gigabytes. The Download* tests therefore
 // locate the SMALLEST accessible file across the catalogue (smallestFile) and
-// stream it to a discarding byte counter; they skip if no small-enough file is
-// available, and NEVER download a full bulk file.
+// stream it to a discarding byte counter (the resume test keeps it in memory to
+// compare bytes); they skip if no small-enough file is available, and NEVER
+// download a full bulk file.
 
 // maxDownloadBytes caps the size of a file the Download* integration tests will
 // fetch, so a live run never pulls a multi-GB bulk file. Only files at or below
@@ -321,5 +323,42 @@ func TestIntegrationDownloadFileWithProgress(t *testing.T) {
 	}
 	if progressCalls == 0 {
 		t.Fatal("progressFn was never called")
+	}
+}
+
+// TestIntegrationDownloadFileResumable downloads the smallest accessible file
+// once in full and once in two halves, the second half through a range request
+// guarded by the ETag of the first download, and requires identical bytes.
+func TestIntegrationDownloadFileResumable(t *testing.T) {
+	client := testClient(t)
+	ctx := testContext(t, 2*time.Minute)
+
+	productID, deliveryID, fileID, size := smallestFile(ctx, t, client)
+	t.Logf("downloading smallest accessible file: product %d delivery %d file %d (%s)",
+		productID, deliveryID, fileID, size)
+
+	var whole bytes.Buffer
+	full, err := client.DownloadFileResumable(ctx, productID, deliveryID, fileID, &whole, nil)
+	skipExpected(t, err)
+	if full.Size != int64(whole.Len()) || full.Size < 2 {
+		t.Fatalf("result size %d, downloaded %d bytes", full.Size, whole.Len())
+	}
+	if full.ETag == "" {
+		t.Fatal("server sent no ETag: resumed downloads are not protected against a changed file")
+	}
+
+	half := full.Size / 2
+	var resumed bytes.Buffer
+	resumed.Write(whole.Bytes()[:half])
+	rest, err := client.DownloadFileResumable(ctx, productID, deliveryID, fileID, &resumed, &bdds.DownloadOptions{
+		Offset: half,
+		ETag:   full.ETag,
+	})
+	skipExpected(t, err)
+	if rest.Resumes != 1 || rest.Restarted {
+		t.Fatalf("server did not serve the range from byte %d: %+v", half, *rest)
+	}
+	if !bytes.Equal(resumed.Bytes(), whole.Bytes()) {
+		t.Fatalf("resumed download (%d bytes) differs from the full download (%d bytes)", resumed.Len(), whole.Len())
 	}
 }

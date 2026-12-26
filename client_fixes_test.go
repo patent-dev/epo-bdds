@@ -36,13 +36,19 @@ func newAuthServer(expiresIn int) (*httptest.Server, *int32) {
 // provided auth server.
 func newTestClient(t *testing.T, apiURL, authURL string) *Client {
 	t.Helper()
+	return newTestClientWithTimeout(t, apiURL, authURL, 5*time.Second)
+}
+
+// newTestClientWithTimeout is newTestClient with a chosen Config.Timeout.
+func newTestClientWithTimeout(t *testing.T, apiURL, authURL string, timeout time.Duration) *Client {
+	t.Helper()
 	client, err := NewClient(&Config{
 		Username:   "u",
 		Password:   "p",
 		BaseURL:    apiURL,
 		MaxRetries: 3,
 		RetryDelay: time.Millisecond,
-		Timeout:    5 * time.Second,
+		Timeout:    timeout,
 	})
 	if err != nil {
 		t.Fatalf("NewClient: %v", err)
@@ -386,8 +392,9 @@ func newPartialDownloadServer(t *testing.T, content []byte, partial, failCount i
 	return srv, &apiCalls
 }
 
-// TestDownloadRetryByteExact verifies that a download retried after a partial
-// write rewinds a seekable destination, producing byte-exact output.
+// TestDownloadRetryByteExact verifies that when the server answers the range
+// request of a retry with the whole file (this server ignores Range), a
+// seekable destination is rewound, producing byte-exact output.
 func TestDownloadRetryByteExact(t *testing.T) {
 	authServer, _ := newAuthServer(3600)
 	defer authServer.Close()
@@ -425,9 +432,10 @@ type nonSeekableWriter struct{ buf bytes.Buffer }
 
 func (w *nonSeekableWriter) Write(p []byte) (int, error) { return w.buf.Write(p) }
 
-// TestDownloadPartialWriteNonSeekableFailsFast verifies that a partial write to
-// a non-seekable destination fails immediately instead of retrying and
-// appending corrupted output.
+// TestDownloadPartialWriteNonSeekableFailsFast verifies that when the server
+// answers the range request of a retry with the whole file (this server
+// ignores Range), a non-seekable destination fails with a typed error instead
+// of having the whole file appended to its partial content.
 func TestDownloadPartialWriteNonSeekableFailsFast(t *testing.T) {
 	authServer, _ := newAuthServer(3600)
 	defer authServer.Close()
@@ -440,11 +448,15 @@ func TestDownloadPartialWriteNonSeekableFailsFast(t *testing.T) {
 
 	dst := &nonSeekableWriter{}
 	err := client.DownloadFile(context.Background(), 1, 2, 3, dst)
-	if err == nil {
-		t.Fatal("expected error for interrupted download to non-seekable destination")
+	var rejected *ResumeRejectedError
+	if !errors.As(err, &rejected) {
+		t.Fatalf("expected *ResumeRejectedError, got %T: %v", err, err)
 	}
-	if c := atomic.LoadInt32(apiCalls); c != 1 {
-		t.Errorf("expected exactly 1 download attempt (no retry after partial write), got %d", c)
+	if rejected.Offset != 10 || rejected.StatusCode != http.StatusOK {
+		t.Errorf("rejected = %+v, want offset 10 and status 200", *rejected)
+	}
+	if c := atomic.LoadInt32(apiCalls); c != 2 {
+		t.Errorf("expected exactly 2 download attempts (partial + rejected resume), got %d", c)
 	}
 	if dst.buf.Len() != 10 {
 		t.Errorf("expected only the 10 partial bytes in destination, got %d", dst.buf.Len())

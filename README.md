@@ -14,7 +14,8 @@ datasets such as DOCDB, INPADOC, and EP full-text.
 - **Product discovery** - list products, fetch a product with its deliveries,
   look up a product by name, get the latest delivery.
 - **File downloads** - stream a delivery file to any `io.Writer`, with an
-  optional progress callback for large files.
+  optional progress callback for large files. Interrupted streams are
+  continued with HTTP range requests instead of starting over.
 - **Automatic auth** - OAuth2 password grant; tokens are cached and refreshed
   before expiry. Every endpoint requires an EPO account.
 - **Robust requests** - retry with backoff and automatic re-authentication on
@@ -95,15 +96,18 @@ config := &bdds.Config{
     Password:   "your-password",                          // required
     BaseURL:    "https://publication-bdds.apps.epo.org",  // default
     UserAgent:  "YourApp/1.0",                            // optional
-    MaxRetries: 3,                                        // default: 3
+    MaxRetries: 3,                                        // default: 3, negative: no retries
     RetryDelay: time.Second,                              // delay between retries, default: 1s
-    Timeout:    30 * time.Second,                         // request timeout, default: 30s
+    Timeout:    30 * time.Second,                         // per request incl. body, default: 30s
+    MaxResumes: 100,                                      // continuations of one download, default: 100
 }
 
 client, err := bdds.NewClient(config)
 ```
 
-`RetryDelay` and `Timeout` are `time.Duration` values.
+`RetryDelay` and `Timeout` are `time.Duration` values. For file downloads
+`Timeout` is not a limit on the whole transfer, see
+[Interrupted and resumed downloads](#interrupted-and-resumed-downloads).
 
 ### Product discovery
 
@@ -152,6 +156,97 @@ err = client.DownloadFileWithProgress(ctx, 3, 12345, 67890, f,
     })
 ```
 
+### Interrupted and resumed downloads
+
+BDDS resets a download stream after 30 minutes, so a large file on a slow
+connection never arrives in one stream. All download methods therefore continue
+a broken stream with `Range: bytes=N-` from the last byte written. The
+destination only ever gets appended to, so it does not have to be seekable and
+may hash while writing.
+
+- A broken stream that delivered data does not count against `MaxRetries`;
+  `MaxResumes` bounds how often one call continues that way. `MaxRetries` bounds
+  consecutive attempts that delivered nothing.
+- `Timeout` does not limit a download as a whole. It limits the wait for the
+  response headers and any gap without data; a stream that stalls for that long
+  is cut and continued like a broken one.
+
+The range request carries the `ETag` of the first response as `If-Range`. If the
+file was replaced on the server in the meantime, the server sends the whole new
+file instead of a range. The library never appends that to partial output: it
+resets the destination first, or fails with a `*ResumeRejectedError` when it
+cannot. A range answer is only used when it is exactly the requested
+continuation of the same file (range, total size, `ETag`, no content encoding).
+
+`DownloadFileResumable` exposes this, and continues a download across calls:
+
+```go
+hasher := sha1.New()
+dst := io.MultiWriter(f, hasher)
+
+opts := &bdds.DownloadOptions{
+    // Called when the server sends the whole file although dst holds data.
+    Restart: func() error {
+        hasher.Reset()
+        if err := f.Truncate(0); err != nil {
+            return err
+        }
+        _, err := f.Seek(0, io.SeekStart)
+        return err
+    },
+}
+
+// One call already continues broken streams by itself. Calling again is for
+// the case that it gave up; bound it and wait in between.
+const rounds = 5
+for round := 1; ; round++ {
+    res, err := client.DownloadFileResumable(ctx, productID, deliveryID, fileID, dst, opts)
+    if err == nil {
+        fmt.Printf("%d bytes, %d resumes\n", res.Size, res.Resumes)
+        break
+    }
+    // dst holds exactly the first Offset bytes of the file (possibly none,
+    // if it was reset): continue from there. Any other error is final.
+    var interrupted *bdds.DownloadInterruptedError
+    if !errors.As(err, &interrupted) || round == rounds {
+        log.Fatal(err)
+    }
+    opts.Offset, opts.ETag = interrupted.Offset, interrupted.ETag
+
+    select {
+    case <-ctx.Done():
+        log.Fatal(ctx.Err())
+    case <-time.After(time.Duration(round) * time.Minute):
+    }
+}
+```
+
+- `Offset` tells the library that the destination already holds exactly the
+  first `Offset` bytes; only the rest is requested. Restoring anything derived
+  from those bytes (a hash over a partial file found on disk) is up to you.
+- `ETag` guards the continuation. Without it, a download continued from
+  `Offset` is not protected against a file replaced in the meantime.
+- An `Offset` equal to the file size is a complete file and succeeds without
+  writing. With a strong `ETag` this is proven by requesting the last byte
+  under `If-Range`; without one only the size is known to match.
+- Without `Restart`, a destination with `Seek` and `Truncate` methods (such as
+  `*os.File`) is rewound and truncated; any other destination makes the call
+  fail with a `*ResumeRejectedError` and is left untouched.
+- One call resets the destination once. If the server then sends the whole
+  file instead of a range again, it does not serve ranges and the call fails
+  with a `*ResumeRejectedError`.
+- Without a `Content-Length` (BDDS always sends one) a truncated file cannot
+  always be told from a complete one.
+
+A failed download tells what the destination holds afterwards:
+
+| Error | Destination holds | What to do |
+|-------|-------------------|------------|
+| `*DownloadInterruptedError` | exactly the first `Offset` bytes of the file (0 after a reset) | continue with `Offset` and `ETag` from the error |
+| `*ResumeRejectedError` | `Offset` bytes that cannot be continued | discard them, download from 0 |
+| `*DestinationError` | unknown: a write or the reset failed (never retried) | fix the destination, discard, download from 0 |
+| any other error | what it held before the call | the offset you passed still applies |
+
 ### Common product IDs
 
 | ID | Name | Description |
@@ -193,6 +288,28 @@ var rateLimit *bdds.RateLimitError
 if errors.As(err, &rateLimit) {
     fmt.Printf("rate limited, retry after %d seconds\n", rateLimit.RetryAfter)
 }
+
+// A download failed after it changed the destination, which now holds
+// exactly the first Offset bytes and can be continued (see above).
+var interrupted *bdds.DownloadInterruptedError
+if errors.As(err, &interrupted) {
+    fmt.Printf("stopped at byte %d of %d after %s\n", interrupted.Offset, interrupted.Size, interrupted.Elapsed)
+}
+
+// A download could not be continued from its offset (the file changed or the
+// range was not served) and the destination could not be reset: discard the
+// partial data and download from the start.
+var rejected *bdds.ResumeRejectedError
+if errors.As(err, &rejected) {
+    fmt.Printf("cannot resume at byte %d (status %d): %s\n", rejected.Offset, rejected.StatusCode, rejected.Reason)
+}
+
+// Writing to the download destination, or resetting it, failed. What it
+// holds is unknown.
+var destination *bdds.DestinationError
+if errors.As(err, &destination) {
+    fmt.Printf("destination failed: %v\n", destination.Err)
+}
 ```
 
 ## Testing
@@ -214,12 +331,19 @@ export EPO_BDDS_PASSWORD=your-password
 ## Regenerating from OpenAPI
 
 The typed code under `generated/` is produced from the hand-crafted `openapi.yaml`
-with [oapi-codegen](https://github.com/oapi-codegen/oapi-codegen). If you change
-the spec, regenerate it:
+with [oapi-codegen](https://github.com/oapi-codegen/oapi-codegen), pinned to
+v2.5.0 in the `//go:generate` directives in `client.go` (other versions emit
+different code). If you change the spec, regenerate it; the generator is
+fetched and run with `go run`, nothing has to be installed:
 
 ```bash
 make generate
 ```
+
+The functions in `generated/` follow the spec one to one. The download
+operation there (`DownloadFile`, `NewDownloadFileRequest`,
+`DownloadFileWithResponse`) takes a `*DownloadFileParams` argument for the
+`Range` and `If-Range` request headers; pass `nil` for a plain download.
 
 ## Related projects
 
