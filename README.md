@@ -232,6 +232,24 @@ for round := 1; ; round++ {
 - Without `Restart`, a destination with `Seek` and `Truncate` methods (such as
   `*os.File`) is rewound and truncated; any other destination makes the call
   fail with a `*ResumeRejectedError` and is left untouched.
+- `Stream`, if set, is called for every response whose body is about to be
+  written, before its first byte: with the offset in the file the stream
+  starts at (0 for a fresh download and after a reset), the total size, and
+  the ETag if it is a strong one and every byte the destination holds was
+  written or passed in under it (empty otherwise, so also when an earlier
+  response of the call had no ETag and a later one has). It fires for the first
+  response, for each stream that continues a broken one and for the whole
+  file after a reset, not for the request that proves a complete file
+  unchanged. With it a caller can record while the download runs from where
+  it could be continued, instead of learning the ETag only when the call
+  ends:
+
+  ```go
+  opts.Stream = func(s bdds.DownloadStream) {
+      // The destination holds s.Offset bytes of the file s.ETag names.
+      saveResumePoint(s.Offset, s.ETag)
+  }
+  ```
 - One call resets the destination once. If the server then sends the whole
   file instead of a range again, it does not serve ranges and the call fails
   with a `*ResumeRejectedError`.

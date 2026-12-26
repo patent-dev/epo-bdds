@@ -59,6 +59,40 @@ type DownloadOptions struct {
 	// *DownloadInterruptedError with the number of bytes it holds now, which
 	// may be 0.
 	Restart func() error
+
+	// Stream, if set, is called for every response whose body is about to
+	// be written to the destination: after its status and headers were
+	// accepted, after the destination was reset if it had to be, and before
+	// the first byte of that response is written. It tells where in the file
+	// the stream starts and which file it belongs to, which is what a caller
+	// needs to record, while the download runs, from where it could be
+	// continued (DownloadOptions.Offset and ETag of a later call).
+	//
+	// It is called for the first response of the call, for every response
+	// that continues a broken stream, and for the whole file that follows a
+	// reset. It is not called for the request that only proves a complete
+	// file unchanged, nor for a response that is rejected or fails before
+	// its body is used.
+	Stream func(DownloadStream)
+}
+
+// DownloadStream describes one response of a download whose body is about to
+// be written to the destination.
+type DownloadStream struct {
+	// Offset is the position in the file of the first byte of the stream:
+	// the number of bytes the destination holds at this point. It is 0 for
+	// a download from the start and after a reset.
+	Offset int64
+	// Size is the total size of the file, -1 if the server did not say.
+	Size int64
+	// ETag is the entity tag of the file the stream belongs to if it is a
+	// strong one, which is the only kind a later call can continue under
+	// (If-Range); empty when the server sent none or a weak one. It is also
+	// empty at an Offset above 0 unless every byte the destination holds
+	// was written, or passed in DownloadOptions, under that same ETag: one
+	// that only a later response brought says nothing about the bytes
+	// before it.
+	ETag string
 }
 
 // DownloadResult describes a completed download.
@@ -178,6 +212,7 @@ func (c *Client) DownloadFileResumable(ctx context.Context, productID, deliveryI
 	if d.opts.Offset > 0 {
 		d.have = d.opts.Offset
 		d.etag = d.opts.ETag
+		d.prefixETag = d.opts.ETag
 	}
 
 	started := time.Now()
@@ -226,6 +261,7 @@ type download struct {
 	have       int64  // bytes of the file dst holds
 	size       int64  // total file size, -1 until a response reports it
 	etag       string // entity tag of the file dst holds a prefix of
+	prefixETag string // entity tag every byte in dst was written or accepted under, "" if not known
 	resumes    int
 	restarts   int   // times this call reset dst
 	wrote      bool  // this call wrote to dst
@@ -398,6 +434,19 @@ func (d *download) attempt(ctx context.Context) error {
 	default:
 		body, _ := io.ReadAll(resp.Body)
 		return statusToError(resp.StatusCode, resp.Header, body)
+	}
+
+	if d.have == 0 {
+		d.prefixETag = d.etag
+	}
+	if d.opts.Stream != nil {
+		stream := DownloadStream{Offset: d.have, Size: d.size}
+		// An ETag that only a later response brought says nothing about
+		// the bytes written before it.
+		if isStrongETag(d.etag) && d.prefixETag == d.etag {
+			stream.ETag = d.etag
+		}
+		d.opts.Stream(stream)
 	}
 
 	src := &stallReader{r: resp.Body, timer: stallTimer, timeout: timeout}
